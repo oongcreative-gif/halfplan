@@ -142,7 +142,7 @@ function card(h){
     </div>
     <div class="stats">
       <div class="stat"><div class="k">포착일</div><div class="v">${h.date.slice(2).replaceAll("-", ".")}</div></div>
-      <div class="stat"><div class="k">거래대금</div><div class="v">${eok(h.amount)}</div></div>
+      <div class="stat"><div class="k">거래대금${h.est ? ' <span title="과거 데이터는 거래량×평균가로 추정" style="color:var(--accent)">추정</span>' : ""}</div><div class="v">${h.est ? "≈" : ""}${eok(h.amount)}</div></div>
       <div class="stat"><div class="k">시가총액</div><div class="v">${cap(h.marcap)}</div></div>
       <div class="stat"><div class="k">섹터</div><div class="v" title="${h.sector}">${h.sector}</div></div>
     </div>

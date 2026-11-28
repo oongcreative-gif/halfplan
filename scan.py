@@ -1,11 +1,12 @@
 """
 거래대금 + 강양봉 스캐너
 조건: 거래대금 >= 2000억, 몸통(시가→종가) 상승률 >= +8%
+KRX 로그인 필요 없음 (FinanceDataReader + 네이버)
 결과: data/hits.json (포착 목록), data/charts/<코드>.json (차트용 일봉)
 
 사용법
   python scan.py                      # 오늘(장 마감 후) 스캔
-  python scan.py --date 20261127      # 특정일 스캔
+  python scan.py --date 20261127      # 특정일 스캔 (과거는 거래대금 추정치)
   python scan.py --backfill-from 20260801   # 그날부터 오늘까지 전부 스캔
   (GitHub Actions에서는 환경변수 SCAN_DATE / BACKFILL_FROM 으로도 받음)
 """
@@ -51,35 +52,9 @@ def save_json(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
-# ───────── 1. 하루치 전 종목 시세 ─────────
-def snapshot_pykrx(day: dt.date) -> pd.DataFrame:
-    from pykrx import stock
-    ymd = day.strftime("%Y%m%d")
-    frames = []
-    for mkt in ("KOSPI", "KOSDAQ"):
-        o = stock.get_market_ohlcv(ymd, market=mkt)
-        if o is None or o.empty:
-            continue
-        c = stock.get_market_cap(ymd, market=mkt)
-        df = o.join(c[["시가총액"]], how="left")
-        df["market"] = mkt
-        frames.append(df)
-    if not frames:
-        return pd.DataFrame(columns=COLS)
-    df = pd.concat(frames)
-    df = df.rename(columns={"시가": "open", "고가": "high", "저가": "low", "종가": "close",
-                            "거래량": "volume", "거래대금": "amount", "등락률": "change_pct",
-                            "시가총액": "marcap"})
-    df["code"] = df.index.astype(str).str.zfill(6)
-    df = df[df["volume"] > 0]                      # 휴장일이면 전부 0 → 빈 표
-    if df.empty:
-        return pd.DataFrame(columns=COLS)
-    df["name"] = ""                                # 이름은 포착 종목만 나중에 채움
-    return df[COLS].reset_index(drop=True)
-
-
-def snapshot_fdr_today() -> pd.DataFrame:
-    """pykrx가 막혔을 때 오늘 시세만 FinanceDataReader로 대체"""
+# ───────── 1. 시세 가져오기 (KRX 로그인 없이) ─────────
+def listing_today() -> pd.DataFrame:
+    """가장 최근 거래일 전 종목 시세 (FinanceDataReader, 로그인 불필요)"""
     import FinanceDataReader as fdr
     df = fdr.StockListing("KRX")
     df = df[df["Market"].isin(["KOSPI", "KOSDAQ", "KOSDAQ GLOBAL"])].copy()
@@ -87,24 +62,56 @@ def snapshot_fdr_today() -> pd.DataFrame:
                             "High": "high", "Low": "low", "Close": "close", "Volume": "volume",
                             "ChagesRatio": "change_pct", "Amount": "amount", "Marcap": "marcap"})
     df["market"] = df["market"].replace({"KOSDAQ GLOBAL": "KOSDAQ"})
+    df["code"] = df["code"].astype(str).str.zfill(6)
     df = df[df["volume"] > 0]
-    return df[COLS].reset_index(drop=True)
+    df["est"] = False
+    return df[COLS + ["est"]].reset_index(drop=True)
 
 
-def get_snapshot(day: dt.date, is_today: bool) -> pd.DataFrame:
-    try:
-        df = snapshot_pykrx(day)
-        if not df.empty and df["amount"].sum() > 0:
-            return df
-    except Exception as e:
-        print(f"  pykrx 실패: {e}")
-    if is_today:
+def latest_trading_day() -> dt.date:
+    """삼성전자 마지막 봉 날짜 = 가장 최근 거래일 (네이버)"""
+    import FinanceDataReader as fdr
+    start = (dt.datetime.now(KST) - dt.timedelta(days=14)).strftime("%Y-%m-%d")
+    return fdr.DataReader("005930", start).index[-1].date()
+
+
+def scan_history(start: dt.date, end: dt.date) -> pd.DataFrame:
+    """과거 기간 스캔: 종목별 일봉(네이버)으로 계산. 네이버 일봉엔 거래대금이 없어서
+    거래대금 = 거래량 x (시가+고가+저가+종가)/4 로 추정 → 사이트에 '추정' 표시"""
+    import FinanceDataReader as fdr
+    from concurrent.futures import ThreadPoolExecutor
+    uni = listing_today()[["code", "name", "market", "close", "marcap"]]
+    print(f"  대상 {len(uni)}종목, 종목별 일봉 조회 중…")
+    fetch_from = (start - dt.timedelta(days=10)).isoformat()
+
+    def one(row):
         try:
-            print("  FinanceDataReader로 대체 시도")
-            return snapshot_fdr_today()
-        except Exception as e:
-            print(f"  FDR 실패: {e}")
-    return pd.DataFrame(columns=COLS)
+            d = fdr.DataReader(row.code, fetch_from, end.isoformat())
+        except Exception:
+            return []
+        if d is None or d.empty:
+            return []
+        d = d[d["Volume"] > 0].copy()
+        d["prev"] = d["Close"].shift(1)
+        d["body"] = (d["Close"] / d["Open"] - 1) * 100
+        d["amt"] = d["Volume"] * (d["Open"] + d["High"] + d["Low"] + d["Close"]) / 4
+        d = d[(d.index.date >= start) & (d["body"] >= MIN_CHANGE) & (d["amt"] >= MIN_AMOUNT)]
+        out = []
+        for idx, r in d.iterrows():
+            ratio = r.Close / row.close if row.close else 0   # 주식수 그대로라고 보고 그날 시총 환산
+            out.append({"date": idx.date(), "code": row.code, "name": row.name, "market": row.market,
+                        "open": r.Open, "high": r.High, "low": r.Low, "close": r.Close,
+                        "change_pct": (r.Close / r.prev - 1) * 100 if r.prev else 0,
+                        "volume": r.Volume, "amount": r.amt, "marcap": row.marcap * ratio, "est": True})
+        return out
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for i, res in enumerate(ex.map(one, uni.itertuples(index=False)), 1):
+            rows += res
+            if i % 500 == 0:
+                print(f"  {i}/{len(uni)}")
+    return pd.DataFrame(rows)
 
 
 # ───────── 2. 조건 필터 ─────────
@@ -112,6 +119,8 @@ def find_hits(df: pd.DataFrame) -> pd.DataFrame:
     for col in ["open", "close", "change_pct", "amount", "marcap"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df[df["open"] > 0].copy()
+    for col in ["open", "close", "amount"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     df["body_pct"] = (df["close"] / df["open"] - 1) * 100       # 몸통: 시가 → 종가 상승률
     m = (df["amount"] >= MIN_AMOUNT) & (df["body_pct"] >= MIN_CHANGE)
     return df[m].copy()
@@ -119,13 +128,6 @@ def find_hits(df: pd.DataFrame) -> pd.DataFrame:
 
 # ───────── 3. 종목명 / 섹터 ─────────
 def fill_name(code: str) -> str:
-    try:
-        from pykrx import stock
-        n = stock.get_market_ticker_name(code)
-        if isinstance(n, str) and n:
-            return n
-    except Exception:
-        pass
     try:
         r = requests.get(f"https://finance.naver.com/item/main.naver?code={code}", headers=UA, timeout=10)
         r.encoding = "euc-kr"
@@ -177,13 +179,6 @@ def fetch_daily(code: str, start: dt.date, end: dt.date) -> pd.DataFrame:
             return df[["Open", "High", "Low", "Close", "Volume"]]
     except Exception as e:
         print(f"  FDR 일봉 실패 {code}: {e}")
-    try:
-        from pykrx import stock
-        df = stock.get_market_ohlcv(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), code)
-        df = df.rename(columns={"시가": "Open", "고가": "High", "저가": "Low", "종가": "Close", "거래량": "Volume"})
-        return df[["Open", "High", "Low", "Close", "Volume"]]
-    except Exception as e:
-        print(f"  pykrx 일봉 실패 {code}: {e}")
     return pd.DataFrame()
 
 
@@ -233,58 +228,71 @@ def business_days(start: dt.date, end: dt.date):
         d += dt.timedelta(days=1)
 
 
+def add_hit(r, day, hits, seen, sectors, new_hits):
+    key = (day.isoformat(), r["code"])
+    if key in seen:
+        old = next((h for h in hits if (h["date"], h["code"]) == key), None)
+        if old is None or not old.get("est") or r.get("est"):
+            return
+        hits.remove(old)          # 추정치였던 기록을 정확한 값으로 교체
+    h = {
+        "date": day.isoformat(),
+        "code": r["code"],
+        "name": r["name"] or fill_name(r["code"]),
+        "market": r["market"],
+        "open": float(r["open"]),
+        "close": float(r["close"]),
+        "change_pct": round(float(r["change_pct"]), 2),
+        "body_pct": round(float(r["body_pct"]), 2),
+        "amount": int(r["amount"]),
+        "marcap": int(r["marcap"] or 0),
+        "sector": get_sector(r["code"], sectors),
+    }
+    if r.get("est"):
+        h["est"] = True
+    hits.append(h)
+    new_hits.append(h)
+    seen.add(key)
+    print(f"   + {h['date']} {h['name']} 몸통 +{h['body_pct']}% {h['amount'] / 1e8:,.0f}억"
+          + (" (추정)" if h.get("est") else ""))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=os.getenv("SCAN_DATE") or "")
     ap.add_argument("--backfill-from", default=os.getenv("BACKFILL_FROM") or "")
     args = ap.parse_args()
 
-    today = dt.datetime.now(KST).date()
+    now = dt.datetime.now(KST)
+    today = now.date()
     parse = lambda s: dt.datetime.strptime(s.replace("-", ""), "%Y%m%d").date()
-    if args.backfill_from:
-        days = list(business_days(parse(args.backfill_from), today))
-    elif args.date:
-        days = [parse(args.date)]
-    else:
-        days = [today]
-    backfill = len(days) > 1
 
     hits = load_json(HITS_FILE, [])
     seen = {(h["date"], h["code"]) for h in hits}
     sectors = load_json(SECTOR_FILE, {})
     new_hits = []
+    backfill = bool(args.backfill_from or args.date)
 
-    for day in days:
-        print(f"[{day}] 스캔")
-        snap = get_snapshot(day, is_today=(day == today))
-        if snap.empty:
-            print("  휴장 또는 데이터 없음")
-            continue
+    if backfill:
+        start = parse(args.backfill_from or args.date)
+        end = parse(args.date) if args.date and not args.backfill_from else today
+        print(f"[{start} ~ {end}] 과거 스캔")
+        found = scan_history(start, end)
+        if not found.empty:
+            found = find_hits(found)
+            for _, r in found.sort_values("date").iterrows():
+                add_hit(r, r["date"], hits, seen, sectors, new_hits)
+    # 최근 거래일은 항상 정확한 거래대금으로 스캔 (과거 스캔 때 추정치였으면 교체)
+    asof = latest_trading_day()
+    if asof == today and now.hour < 16:
+        print("장 마감 전이라 최근 거래일 스캔은 건너뜁니다.")
+    elif not args.date or args.backfill_from or parse(args.date) == asof:
+        print(f"[{asof}] 스캔 (최근 거래일)")
+        snap = listing_today()
         found = find_hits(snap)
         print(f"  전체 {len(snap)}종목 중 {len(found)}종목 포착")
         for _, r in found.iterrows():
-            key = (day.isoformat(), r["code"])
-            if key in seen:
-                continue
-            h = {
-                "date": day.isoformat(),
-                "code": r["code"],
-                "name": r["name"] or fill_name(r["code"]),
-                "market": r["market"],
-                "open": float(r["open"]),
-                "close": float(r["close"]),
-                "change_pct": round(float(r["change_pct"]), 2),
-                "body_pct": round(float(r["body_pct"]), 2),
-                "amount": int(r["amount"]),
-                "marcap": int(r["marcap"] or 0),
-                "sector": get_sector(r["code"], sectors),
-            }
-            hits.append(h)
-            new_hits.append(h)
-            seen.add(key)
-            print(f"   + {h['name']} 몸통 +{h['body_pct']}% {h['amount'] / 1e8:,.0f}억")
-        if backfill:
-            time.sleep(0.5)
+            add_hit(r, asof, hits, seen, sectors, new_hits)
 
     hits.sort(key=lambda h: (h["date"], h["amount"]), reverse=True)
     save_json(HITS_FILE, hits)
