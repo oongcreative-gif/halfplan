@@ -138,7 +138,7 @@ function card(h){
   el.innerHTML = `
     <div class="top">
       <div><span class="name">${h.name}</span><span class="code">${h.code}</span><span class="mkt">${h.market}</span></div>
-      <div style="text-align:right"><div class="chg">몸통 +${(h.body_pct ?? 0).toFixed(2)}%</div><div style="color:var(--sub);font-size:12px;margin-top:2px">전일비 ${h.change_pct >= 0 ? "+" : ""}${h.change_pct.toFixed(2)}%</div></div>
+      <div style="text-align:right"><div class="chg">몸통 +${(h.body_pct ?? 0).toFixed(2)}%</div><div style="color:var(--sub);font-size:12px;margin-top:2px">${h.change_pct == null ? "신규상장" : "전일비 " + (h.change_pct >= 0 ? "+" : "") + h.change_pct.toFixed(2) + "%"}</div></div>
     </div>
     <div class="stats">
       <div class="stat"><div class="k">포착일</div><div class="v">${h.date.slice(2).replaceAll("-", ".")}</div></div>
