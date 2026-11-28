@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>거래대금 강양봉 스캐너</title>
+<script src="vendor/lightweight-charts.standalone.production.js"></script>
+<style>
+  :root{
+    --bg:#0f1218; --panel:#171b23; --line:#262c38; --text:#e6e9ef; --sub:#8b93a5;
+    --up:#f0434f; --down:#3d7cf0; --accent:#f5b83d; --ma20:#3ee0c2; --ma60:#f5b83d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+  header{padding:20px 24px 12px;border-bottom:1px solid var(--line)}
+  h1{margin:0;font-size:20px;letter-spacing:-.3px}
+  h1 span{color:var(--up)}
+  .meta{color:var(--sub);font-size:13px;margin-top:6px}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;padding:12px 24px;border-bottom:1px solid var(--line);
+       position:sticky;top:0;background:var(--bg);z-index:5}
+  select,input{background:var(--panel);color:var(--text);border:1px solid var(--line);
+               border-radius:8px;padding:8px 10px;font-size:14px}
+  input{min-width:160px}
+  .count{margin-left:auto;align-self:center;color:var(--sub);font-size:13px}
+  main{padding:16px 24px 40px}
+  .day{margin:18px 0 10px;font-size:15px;color:var(--accent);font-weight:600}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .top{display:flex;justify-content:space-between;align-items:flex-start;padding:12px 14px 4px}
+  .name{font-size:17px;font-weight:700}
+  .code{color:var(--sub);font-size:12px;margin-left:6px;font-weight:400}
+  .mkt{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:1px 5px;margin-left:6px;color:var(--sub)}
+  .chg{color:var(--up);font-size:18px;font-weight:700;white-space:nowrap}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:6px 14px 10px}
+  .stat .k{color:var(--sub);font-size:11px}
+  .stat .v{font-size:14px;font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chart{height:260px;border-top:1px solid var(--line)}
+  .links{display:flex;gap:12px;padding:8px 14px;border-top:1px solid var(--line);font-size:12px}
+  .links a{color:var(--sub);text-decoration:none}
+  .links a:hover{color:var(--text)}
+  .legend{color:var(--sub);font-size:11px;margin-left:auto}
+  .legend b{font-weight:400}
+  .empty{color:var(--sub);text-align:center;padding:80px 0}
+  @media(max-width:520px){.grid{grid-template-columns:1fr}header,.bar,main{padding-left:12px;padding-right:12px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>거래대금 <span id="cAmt">2,000억</span>↑ · 몸통 <span id="cChg">+8%</span>↑ 양봉</h1>
+  <div class="meta" id="meta">불러오는 중…</div>
+</header>
+
+<div class="bar">
+  <select id="fDate"><option value="">전체 날짜</option></select>
+  <select id="fMkt"><option value="">전체 시장</option><option>KOSPI</option><option>KOSDAQ</option></select>
+  <select id="fSector"><option value="">전체 섹터</option></select>
+  <select id="fSort">
+    <option value="date">포착일순</option>
+    <option value="amount">거래대금순</option>
+    <option value="chg">몸통 크기순</option>
+    <option value="cap">시총순</option>
+  </select>
+  <input id="fQ" placeholder="종목명/코드 검색">
+  <div class="count" id="count"></div>
+</div>
+
+<main id="list"></main>
+
+<script>
+const $ = id => document.getElementById(id);
+let HITS = [];
+const chartCache = {};
+
+const eok = v => Math.round(v / 1e8).toLocaleString() + "억";
+const cap = v => v >= 1e12 ? (v / 1e12).toFixed(1) + "조" : Math.round(v / 1e8).toLocaleString() + "억";
+const won = v => Math.round(v).toLocaleString();
+
+async function init(){
+  try{
+    const [hits, meta] = await Promise.all([
+      fetch("data/hits.json?" + Date.now()).then(r => r.json()),
+      fetch("data/meta.json?" + Date.now()).then(r => r.ok ? r.json() : null).catch(() => null)
+    ]);
+    HITS = hits;
+    if(meta){
+      $("meta").textContent = `마지막 업데이트 ${meta.updated} · 누적 ${hits.length}건`;
+      $("cAmt").textContent = meta.min_amount_eok.toLocaleString() + "억";
+      $("cChg").textContent = "+" + meta.min_change + "%";
+    } else {
+      $("meta").textContent = `누적 ${hits.length}건`;
+    }
+  }catch(e){
+    $("meta").textContent = "데이터를 아직 불러올 수 없어요 (첫 스캔 전일 수 있음)";
+  }
+  const dates = [...new Set(HITS.map(h => h.date))].sort().reverse();
+  dates.forEach(d => $("fDate").insertAdjacentHTML("beforeend", `<option>${d}</option>`));
+  const secs = {};
+  HITS.forEach(h => secs[h.sector] = (secs[h.sector] || 0) + 1);
+  Object.entries(secs).sort((a, b) => b[1] - a[1])
+    .forEach(([s, n]) => $("fSector").insertAdjacentHTML("beforeend", `<option value="${s}">${s} (${n})</option>`));
+  ["fDate","fMkt","fSector","fSort"].forEach(id => $(id).onchange = render);
+  $("fQ").oninput = render;
+  render();
+}
+
+function render(){
+  const d = $("fDate").value, m = $("fMkt").value, s = $("fSector").value,
+        q = $("fQ").value.trim(), sort = $("fSort").value;
+  let rows = HITS.filter(h =>
+    (!d || h.date === d) && (!m || h.market === m) && (!s || h.sector === s) &&
+    (!q || h.name.includes(q) || h.code.includes(q)));
+  const key = {date: h => h.date + String(h.amount).padStart(16, "0"), amount: h => h.amount,
+               chg: h => (h.body_pct ?? h.change_pct), cap: h => h.marcap}[sort];
+  rows.sort((a, b) => key(a) < key(b) ? 1 : key(a) > key(b) ? -1 : 0);
+  $("count").textContent = `${rows.length}건`;
+
+  const list = $("list");
+  list.innerHTML = "";
+  if(!rows.length){ list.innerHTML = `<div class="empty">조건에 맞는 종목이 없어요</div>`; return; }
+
+  // 포착일순이면 날짜별로 묶어서, 아니면 한 덩어리로
+  const groups = sort === "date"
+    ? rows.reduce((g, h) => ((g[h.date] ||= []).push(h), g), {})
+    : {"": rows};
+  for(const [date, items] of Object.entries(groups)){
+    if(date) list.insertAdjacentHTML("beforeend", `<div class="day">${date} · ${items.length}종목</div>`);
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    items.forEach(h => grid.appendChild(card(h)));
+    list.appendChild(grid);
+  }
+}
+
+function card(h){
+  const el = document.createElement("div");
+  el.className = "card";
+  el.innerHTML = `
+    <div class="top">
+      <div><span class="name">${h.name}</span><span class="code">${h.code}</span><span class="mkt">${h.market}</span></div>
+      <div style="text-align:right"><div class="chg">몸통 +${(h.body_pct ?? 0).toFixed(2)}%</div><div style="color:var(--sub);font-size:12px;margin-top:2px">전일비 ${h.change_pct >= 0 ? "+" : ""}${h.change_pct.toFixed(2)}%</div></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="k">포착일</div><div class="v">${h.date.slice(2).replaceAll("-", ".")}</div></div>
+      <div class="stat"><div class="k">거래대금${h.est ? ' <span title="과거 데이터는 거래량×평균가로 추정" style="color:var(--accent)">추정</span>' : ""}</div><div class="v">${h.est ? "≈" : ""}${eok(h.amount)}</div></div>
+      <div class="stat"><div class="k">시가총액</div><div class="v">${cap(h.marcap)}</div></div>
+      <div class="stat"><div class="k">섹터</div><div class="v" title="${h.sector}">${h.sector}</div></div>
+    </div>
+    <div class="chart"></div>
+    <div class="links">
+      <a href="https://finance.naver.com/item/main.naver?code=${h.code}" target="_blank">네이버 증권 ↗</a>
+      <span>포착 종가 ${won(h.close)}원</span>
+      <span class="legend"><b style="color:var(--ma20)">━ 20일</b> &nbsp;<b style="color:var(--ma60)">━ 60일</b></span>
+    </div>`;
+  lazyChart(el.querySelector(".chart"), h);
+  return el;
+}
+
+const io = new IntersectionObserver(entries => entries.forEach(e => {
+  if(e.isIntersecting){ io.unobserve(e.target); e.target._draw(); }
+}), {rootMargin: "300px"});
+
+function lazyChart(box, h){
+  box._draw = () => drawChart(box, h);
+  io.observe(box);
+}
+
+async function getBars(code){
+  if(!chartCache[code]) chartCache[code] = fetch(`data/charts/${code}.json`).then(r => r.ok ? r.json() : []).catch(() => []);
+  return chartCache[code];
+}
+
+function ma(bars, n){
+  const out = []; let sum = 0;
+  bars.forEach((b, i) => {
+    sum += b.c; if(i >= n) sum -= bars[i - n].c;
+    if(i >= n - 1) out.push({time: b.t, value: sum / n});
+  });
+  return out;
+}
+
+async function drawChart(box, h){
+  const bars = await getBars(h.code);
+  if(!bars.length){ box.innerHTML = `<div class="empty" style="padding:100px 0">차트 데이터 없음</div>`; return; }
+  const chart = LightweightCharts.createChart(box, {
+    autoSize: true,
+    layout: {background: {color: "transparent"}, textColor: "#8b93a5", fontSize: 11},
+    grid: {vertLines: {color: "#1e232d"}, horzLines: {color: "#1e232d"}},
+    rightPriceScale: {borderColor: "#262c38"},
+    timeScale: {borderColor: "#262c38"},
+    crosshair: {mode: 0},
+    localization: {priceFormatter: p => Math.round(p).toLocaleString()},
+  });
+  const candle = chart.addCandlestickSeries({
+    upColor: "#f0434f", downColor: "#3d7cf0", borderVisible: false,
+    wickUpColor: "#f0434f", wickDownColor: "#3d7cf0",
+  });
+  candle.setData(bars.map(b => ({time: b.t, open: b.o, high: b.h, low: b.l, close: b.c})));
+  chart.addLineSeries({color: "#3ee0c2", lineWidth: 1, priceLineVisible: false, lastValueVisible: false})
+       .setData(ma(bars, 20));
+  chart.addLineSeries({color: "#f5b83d", lineWidth: 1, priceLineVisible: false, lastValueVisible: false})
+       .setData(ma(bars, 60));
+  const vol = chart.addHistogramSeries({priceFormat: {type: "volume"}, priceScaleId: "", lastValueVisible: false, priceLineVisible: false});
+  vol.priceScale().applyOptions({scaleMargins: {top: 0.8, bottom: 0}});
+  vol.setData(bars.map(b => ({time: b.t, value: b.v, color: b.c >= b.o ? "rgba(240,67,79,.45)" : "rgba(61,124,240,.45)"})));
+
+  // 이 종목의 모든 포착일 표시 (지금 카드의 포착일은 노란색)
+  const marks = HITS.filter(x => x.code === h.code).map(x => ({
+    time: x.date, position: "belowBar", shape: "arrowUp",
+    color: x.date === h.date ? "#f5b83d" : "#8b93a5", text: x.date === h.date ? "포착" : ""
+  })).sort((a, b) => a.time < b.time ? -1 : 1);
+  candle.setMarkers(marks);
+
+  // 포착일 앞 80봉 ~ 뒤 최대 40봉이 보이게
+  const idx = bars.findIndex(b => b.t === h.date);
+  const to = idx < 0 ? bars.length - 1 : Math.min(bars.length - 1, idx + 40);
+  chart.timeScale().setVisibleLogicalRange({from: Math.max(0, to - 120), to: to + 2});
+}
+
+init();
+</script>
+</body>
+</html>
