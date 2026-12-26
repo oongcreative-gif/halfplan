@@ -72,7 +72,7 @@ def listing_today() -> pd.DataFrame:
     df = df[df["Market"].isin(["KOSPI", "KOSDAQ", "KOSDAQ GLOBAL"])].copy()
     df = df.rename(columns={"Code": "code", "Name": "name", "Market": "market", "Open": "open",
                             "High": "high", "Low": "low", "Close": "close", "Volume": "volume",
-                            "ChagesRatio": "change_pct", "Amount": "amount", "Marcap": "marcap"})
+                            "ChagesRatio": "change_pct", "ChangesRatio": "change_pct", "Amount": "amount", "Marcap": "marcap"})
     df["market"] = df["market"].replace({"KOSDAQ GLOBAL": "KOSDAQ"})
     df["code"] = df["code"].astype(str).str.zfill(6)
     df = df[df["volume"] > 0]
@@ -85,6 +85,26 @@ def latest_trading_day() -> dt.date:
     import FinanceDataReader as fdr
     start = (dt.datetime.now(KST) - dt.timedelta(days=14)).strftime("%Y-%m-%d")
     return fdr.DataReader("005930", start).index[-1].date()
+
+
+def listing_is_final(day: dt.date) -> bool:
+    """전 종목 시세 파일이 장 마감 후(16시 이후)에 갱신됐는지 확인. 장중 값이면 거래대금이 덜 쌓여 있음"""
+    headers = {}
+    if os.getenv("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    try:
+        r = requests.get("https://api.github.com/repos/FinanceData/fdr_krx_data_cache/commits",
+                         params={"path": f"data/listing/krx/{day.isoformat()}.csv", "per_page": 1},
+                         headers=headers, timeout=20)
+        r.raise_for_status()
+        commits = r.json()
+        if not commits:
+            return False
+        t = dt.datetime.fromisoformat(commits[0]["commit"]["committer"]["date"].replace("Z", "+00:00"))
+        return t.astimezone(KST) >= dt.datetime.combine(day, dt.time(16), KST)
+    except Exception as e:
+        print(f"  시세 갱신 시각 확인 실패: {e}")
+        return False
 
 
 def scan_history(start: dt.date, end: dt.date) -> pd.DataFrame:
@@ -370,9 +390,18 @@ def main():
         print("장 마감 전이라 최근 거래일 스캔은 건너뜁니다.")
     elif not args.date or args.backfill_from or parse(args.date) == asof:
         print(f"[{asof}] 스캔 (최근 거래일)")
-        snap = listing_today()
-        found = find_hits(snap)
-        print(f"  전체 {len(snap)}종목 중 {len(found)}종목 포착")
+        found = pd.DataFrame()
+        if listing_is_final(asof):
+            snap = listing_today()
+            found = find_hits(snap)
+            print(f"  전체 {len(snap)}종목 중 {len(found)}종목 포착")
+        elif asof < today:
+            print("  마감 시세 파일이 없어서 종목별 일봉으로 추정합니다.")
+            found = scan_history(asof, asof)
+            if not found.empty:
+                found = find_hits(found)
+        else:
+            print("  마감 시세가 아직 안 올라와서 건너뜁니다. 다음 예약 때 다시 확인합니다.")
         for _, r in found.iterrows():
             add_hit(r, asof, hits, seen, sectors, new_hits)
 
